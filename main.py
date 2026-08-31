@@ -47,6 +47,9 @@ class GraphVisualizer:
         self.graph_is_undirected = None
         self.pending_node_position = None  # Store position when modal is shown
         
+        # Reliable modal-open flag (avoids fragile DOM style string comparisons)
+        self._modal_open = False
+        
         # Interaction state
         self.current_tool = 'add-node'
         self.selected_node = None
@@ -276,7 +279,15 @@ class GraphVisualizer:
         self.ctx.fillStyle = text_color
         # Use custom_name if available, otherwise use node.name
         display_name = node.custom_name if hasattr(node, 'custom_name') else str(node.name)
-        self.ctx.fillText(display_name, node.x, node.y - 6)
+        # Split long labels at the first space so they fit inside the circle
+        if ' ' in display_name and len(display_name) > 8:
+            parts = display_name.split(' ', 1)
+            self.ctx.font = 'bold 10px Inter, -apple-system, BlinkMacSystemFont, sans-serif'
+            self.ctx.fillText(parts[0], node.x, node.y - 8)
+            self.ctx.fillText(parts[1], node.x, node.y + 6)
+        else:
+            self.ctx.font = 'bold 14px Inter, -apple-system, BlinkMacSystemFont, sans-serif'
+            self.ctx.fillText(display_name, node.x, node.y - 6)
         
         # Highlight selected node
         if self.selected_node == node:
@@ -309,7 +320,12 @@ class GraphVisualizer:
             self.ctx.textAlign = 'center'
             # Format as integer (no decimal point)
             h_value = int(node.heuristic)
-            self.ctx.fillText(f'h={h_value}', node.x, node.y + 8)
+            # Place heuristic below the circle for nodes with long (two-line) labels
+            display_name = node.custom_name if hasattr(node, 'custom_name') else str(node.name)
+            if ' ' in display_name and len(display_name) > 8:
+                self.ctx.fillText(f'h={h_value}', node.x, node.y + 34)
+            else:
+                self.ctx.fillText(f'h={h_value}', node.x, node.y + 8)
     
     def draw_node_on_context(self, ctx, node):
         """Draw a node on a specific context (for export)"""
@@ -653,6 +669,7 @@ class GraphVisualizer:
     
     def show_graph_type_modal(self):
         """Show modal to choose graph type"""
+        self._modal_open = True
         modal = document['graph-type-modal']
         modal.style.display = 'flex'
         
@@ -663,6 +680,7 @@ class GraphVisualizer:
         """Hide graph type modal"""
         modal = document['graph-type-modal']
         modal.style.display = 'none'
+        self._modal_open = False
     
     def set_graph_type_directed(self, event=None):
         """User selected DIRECTED graph type"""
@@ -730,15 +748,12 @@ class GraphVisualizer:
         self.show_node_name_modal()
     
     def is_modal_open(self):
-        """Check if any modal is currently open"""
-        graph_type_modal = document['graph-type-modal']
-        node_name_modal = document['node-name-modal']
-        
-        return (graph_type_modal.style.display == 'flex' or 
-                node_name_modal.style.display == 'flex')
+        """Check if any modal is currently open (uses Python flag for reliability)."""
+        return self._modal_open
     
     def show_node_name_modal(self):
         """Show modal to enter node name"""
+        self._modal_open = True
         modal = document['node-name-modal']
         input_field = document['node-name-input']
         
@@ -758,6 +773,7 @@ class GraphVisualizer:
         """Hide node name modal"""
         modal = document['node-name-modal']
         modal.style.display = 'none'
+        self._modal_open = False
     
     def create_node_with_name(self, event=None):
         """Create node with the name from modal"""
@@ -1038,6 +1054,7 @@ class GraphVisualizer:
         document['btn-export-gif'].bind('click', self.export_gif)
         document['btn-export-sequence'].bind('click', self.export_sequence)
         document['btn-export-pdf'].bind('click', self.export_pdf)
+        document['btn-export-data-pdf'].bind('click', self.export_data_pdf)
         document['btn-export-svg'].bind('click', self.export_svg)
         document['btn-export-json'].bind('click', self.export_json)
         document['btn-export-csv'].bind('click', self.export_csv)
@@ -1340,9 +1357,9 @@ class GraphVisualizer:
         self.edge_start_node = None
         self.selected_node = None
         self.render()
-        
-        # Re-initialize Lucide icons
-        self.safe_lucide_init()
+        # Note: lucide icons are already rendered from page load; no need to
+        # re-initialise on every tool switch (doing so caused click-handling
+        # glitches in Brython).
     
     def on_algorithm_change(self, event):
         """Handle algorithm selection change"""
@@ -1978,12 +1995,14 @@ class GraphVisualizer:
     
     def export_pdf(self, event):
         """Export comprehensive PDF report"""
-        if not window.jsPDF:
+        try:
+            pdf_lib = window.jspdf
+        except AttributeError:
             alert('PDF library not loaded')
             return
         
         # Create PDF document
-        pdf = window.jsPDF.jsPDF()
+        pdf = pdf_lib.jsPDF()
         
         # Add title
         pdf.setFontSize(20)
@@ -2021,13 +2040,241 @@ class GraphVisualizer:
         # Save PDF
         pdf.save('search-report.pdf')
     
+    def _get_display_name(self, node_id):
+        """Return the custom display name for a node id, falling back to the raw id."""
+        if node_id in self.nodes:
+            node = self.nodes[node_id]
+            return node.custom_name if hasattr(node, 'custom_name') and node.custom_name else str(node_id)
+        return str(node_id)
+
+    def _resolve_names(self, id_list):
+        """Convert a list of node ids to display names."""
+        return [self._get_display_name(nid) for nid in id_list]
+
+    def export_data_pdf(self, event):
+        """Export live data pool as a single-page landscape PDF with 4 clearly visible tables."""
+        try:
+            pdf_lib = window.jspdf
+        except AttributeError:
+            alert('PDF library not loaded')
+            return
+
+        try:
+            # ── Gather live data ──────────────────────────────────────
+            fringe = []
+            visited = []
+            traversal = []
+            path = []
+
+            if self.search_agent:
+                if self.animation_states and self.current_state_index >= 0:
+                    state = self.animation_states[self.current_state_index]
+                    fringe    = self._resolve_names(state['fringe'])
+                    visited   = self._resolve_names(state['visited'])
+                    traversal = self._resolve_names(state['traversal'])
+                    path      = self._resolve_names(state['path'])
+                else:
+                    fringe    = self._resolve_names(self.search_agent.fringe_list)
+                    visited   = self._resolve_names(self.search_agent.visited_list)
+                    traversal = self._resolve_names(self.search_agent.traversal_array)
+                    path      = self._resolve_names(self.search_agent.path_found)
+
+            algo_name = document['algorithm-select'].options[
+                document['algorithm-select'].selectedIndex].text
+            date_str = window.Date.new().toLocaleString()
+
+            status_str = 'Not run yet'
+            if self.search_agent:
+                if self.search_agent.success:
+                    status_str = 'Goal Found | Path Cost: ' + str(self.search_agent.path_cost) + ' | Nodes Explored: ' + str(self.search_agent.nodes_explored)
+                else:
+                    reason = self.search_agent.failure_reason if self.search_agent.failure_reason else 'No Path Found'
+                    status_str = str(reason) + ' | Nodes Explored: ' + str(self.search_agent.nodes_explored)
+
+            # ── Create landscape PDF ──────────────────────────────────
+            opts = window.JSON.parse('{"orientation":"landscape","unit":"mm","format":"a4"}')
+            pdf = pdf_lib.jsPDF(opts)
+
+            PW = 297
+            PH = 210
+            M  = 12
+
+            # ── Header stripe ─────────────────────────────────────────
+            pdf.setFillColor(15, 23, 42)
+            pdf.rect(0, 0, PW, 18, 'F')
+            pdf.setFont('helvetica', 'bold')
+            pdf.setFontSize(13)
+            pdf.setTextColor(255, 255, 255)
+            pdf.text('AI Search Algorithm Visualizer - Live Data Report', M, 12)
+            pdf.setFont('helvetica', 'normal')
+            pdf.setFontSize(8)
+            pdf.setTextColor(180, 200, 230)
+            pdf.text(str(algo_name) + '   ' + str(date_str), PW - M - 80, 12)
+
+            # ── Status bar ────────────────────────────────────────────
+            pdf.setFillColor(30, 41, 59)
+            pdf.rect(0, 18, PW, 10, 'F')
+            pdf.setFont('helvetica', 'normal')
+            pdf.setFontSize(9)
+            pdf.setTextColor(148, 200, 255)
+            pdf.text('Status:  ' + str(status_str), M, 25)
+
+            # ── Table layout constants ────────────────────────────────
+            TOP = 32
+            COL_GAP = 6
+            ROW_GAP = 6
+            COL_W = (PW - 2 * M - COL_GAP) / 2
+            TBL_H = (PH - TOP - M - ROW_GAP) / 2
+            ROW_H = 7
+            HDR_H = 8
+            SUB_H = 6
+            PAD = 3
+
+            # Positions for 2x2 grid
+            positions = [
+                (M, TOP),
+                (M + COL_W + COL_GAP, TOP),
+                (M, TOP + TBL_H + ROW_GAP),
+                (M + COL_W + COL_GAP, TOP + TBL_H + ROW_GAP)
+            ]
+            titles = [
+                'OPEN LIST (Frontier)',
+                'CLOSE LIST (Explored)',
+                'TRAVERSAL ORDER',
+                'PATH FOUND'
+            ]
+            colors = [
+                (37, 99, 235),
+                (109, 40, 217),
+                (13, 148, 136),
+                (217, 119, 6)
+            ]
+            data_lists = [fringe, visited, traversal, path]
+
+            # ── Draw each table ───────────────────────────────────────
+            t = 0
+            while t < 4:
+                tx = positions[t][0]
+                ty = positions[t][1]
+                cr = colors[t][0]
+                cg = colors[t][1]
+                cb = colors[t][2]
+                title = titles[t]
+                items = data_lists[t]
+
+                # Outer border
+                pdf.setDrawColor(180, 180, 180)
+                pdf.setLineWidth(0.3)
+                pdf.rect(tx, ty, COL_W, TBL_H)
+
+                # Title bar
+                pdf.setFillColor(cr, cg, cb)
+                pdf.rect(tx, ty, COL_W, HDR_H, 'F')
+                pdf.setFont('helvetica', 'bold')
+                pdf.setFontSize(10)
+                pdf.setTextColor(255, 255, 255)
+                pdf.text(title, tx + PAD, ty + HDR_H - 2.5)
+
+                # Item count
+                count_str = '(' + str(len(items)) + ' items)'
+                pdf.setFontSize(8)
+                pdf.text(count_str, tx + COL_W - PAD - 25, ty + HDR_H - 2.5)
+
+                # Column header row
+                pdf.setFillColor(240, 242, 245)
+                pdf.rect(tx, ty + HDR_H, COL_W, SUB_H, 'F')
+                pdf.setFont('helvetica', 'bold')
+                pdf.setFontSize(8)
+                pdf.setTextColor(80, 80, 90)
+                pdf.text('#', tx + PAD, ty + HDR_H + SUB_H - 1.8)
+                pdf.text('Node', tx + PAD + 10, ty + HDR_H + SUB_H - 1.8)
+
+                # Separator below column headers
+                pdf.setDrawColor(200, 200, 210)
+                pdf.setLineWidth(0.2)
+                pdf.line(tx, ty + HDR_H + SUB_H, tx + COL_W, ty + HDR_H + SUB_H)
+
+                # Data rows
+                content_top = ty + HDR_H + SUB_H
+                avail_h = TBL_H - HDR_H - SUB_H
+                max_rows = int(avail_h / ROW_H)
+
+                pdf.setFont('helvetica', 'normal')
+                pdf.setFontSize(8)
+
+                if len(items) == 0:
+                    pdf.setTextColor(160, 160, 170)
+                    pdf.text('-- empty --', tx + PAD + 10, content_top + ROW_H - 2)
+                else:
+                    show_count = len(items)
+                    if show_count > max_rows:
+                        show_count = max_rows
+                    has_overflow = len(items) > max_rows
+                    if has_overflow:
+                        show_count = max_rows - 1
+
+                    idx = 0
+                    while idx < show_count:
+                        ry = content_top + idx * ROW_H
+                        # Alternating row bg
+                        if idx % 2 == 1:
+                            pdf.setFillColor(248, 249, 252)
+                            pdf.rect(tx, ry, COL_W, ROW_H, 'F')
+                        # Row separator
+                        pdf.setDrawColor(220, 222, 228)
+                        pdf.setLineWidth(0.15)
+                        pdf.line(tx, ry + ROW_H, tx + COL_W, ry + ROW_H)
+                        # Index number
+                        pdf.setTextColor(100, 100, 110)
+                        pdf.setFont('helvetica', 'normal')
+                        pdf.setFontSize(8)
+                        pdf.text(str(idx + 1), tx + PAD, ry + ROW_H - 2)
+                        # Node name
+                        pdf.setTextColor(30, 30, 40)
+                        name_s = str(items[idx])
+                        if len(name_s) > 22:
+                            name_s = name_s[:20] + '..'
+                        pdf.text(name_s, tx + PAD + 10, ry + ROW_H - 2)
+                        idx = idx + 1
+
+                    # Overflow row
+                    if has_overflow:
+                        oy = content_top + show_count * ROW_H
+                        pdf.setFillColor(255, 250, 230)
+                        pdf.rect(tx, oy, COL_W, ROW_H, 'F')
+                        pdf.setFont('helvetica', 'italic')
+                        pdf.setFontSize(7)
+                        pdf.setTextColor(160, 120, 30)
+                        remaining = len(items) - show_count
+                        pdf.text('  ... and ' + str(remaining) + ' more', tx + PAD, oy + ROW_H - 2)
+
+                t = t + 1
+
+            # ── Footer ────────────────────────────────────────────────
+            pdf.setDrawColor(100, 120, 150)
+            pdf.setLineWidth(0.3)
+            pdf.line(M, PH - 5, PW - M, PH - 5)
+            pdf.setFont('helvetica', 'italic')
+            pdf.setFontSize(7)
+            pdf.setTextColor(130, 140, 160)
+            pdf.text('Generated by AI Search Algorithm Visualizer v2.0', M, PH - 2)
+            pdf.text('Page 1 / 1', PW - M - 20, PH - 2)
+
+            # ── Save / auto-download ──────────────────────────────────
+            pdf.save('search-live-data.pdf')
+
+        except Exception as ex:
+            print('PDF export error: ' + str(ex))
+            alert('Error exporting PDF: ' + str(ex))
+
+
     def export_svg(self, event):
         """Export graph as SVG"""
         svg_content = self.generate_svg()
         blob = window.Blob.new([svg_content], {'type': 'image/svg+xml'})
         url = window.URL.createObjectURL(blob)
         self.download_file(url, 'graph.svg')
-    
+
     def generate_svg(self):
         """Generate SVG representation of graph"""
         svg = f'<svg width="{self.canvas.width}" height="{self.canvas.height}" xmlns="http://www.w3.org/2000/svg">\n'
@@ -2164,68 +2411,150 @@ class GraphVisualizer:
                 print(f'Error loading graph: {error_msg}')
                 print(traceback.format_exc())
                 alert(f'Error loading graph: {error_msg}')
+            finally:
+                # Reset file input so the same file can be re-imported without
+                # needing to pick a different file first (browser 'change' event
+                # only fires when the selected path actually changes).
+                file_input.value = ''
         
         reader.bind('load', on_load)
         reader.readAsText(file)
     
     def load_graph_from_data(self, data):
-        """Load graph from data dictionary"""
+        """Load graph from data dictionary.
+        
+        Supports two JSON formats:
+        
+        Format A (native): data has 'graph.nodes' with embedded neighbors,
+            'graph.source', 'graph.goals', 'metadata.is_undirected'.
+        
+        Format B (external): data has top-level 'nodes' (with id, label, h,
+            x, y, start, goal) and top-level 'edges' (with source, target,
+            weight), and optional top-level 'directed' boolean.
+        """
         # Clear current graph
         self.nodes = {}
         self.node_counter = 0
         self.source_node = None
         self.goal_nodes = []
-        
+
+        # ── Detect format ──────────────────────────────────────────────────
+        # Format B has a top-level 'nodes' list whose items use 'id' field
+        is_format_b = (
+            'nodes' in data
+            and isinstance(data.get('nodes'), list)
+            and len(data['nodes']) > 0
+            and 'id' in data['nodes'][0]
+        )
+
+        if is_format_b:
+            self._load_format_b(data)
+        else:
+            self._load_format_a(data)
+
+        self.render()
+        self.update_graph_stats()
+
+    def _load_format_b(self, data):
+        """Load graph from external format (nodes/edges arrays with id/label/h/start/goal)."""
+        # Directed vs undirected: external format uses 'directed' boolean (default True)
+        is_directed = data.get('directed', True)
+        self.graph_is_undirected = not is_directed
+        mode_text = "UNDIRECTED" if self.graph_is_undirected else "DIRECTED"
+        print(f'📊 Loaded graph type (Format B): {mode_text}')
+        self.update_graph_type_indicator()
+
+        id_to_node = {}   # map node "id" string → Node object
+
+        # ── Create nodes ──────────────────────────────────────────────────
+        for node_data in data.get('nodes', []):
+            node_id   = str(node_data.get('id', self.node_counter))
+            label     = node_data.get('label', node_id)
+            heuristic = float(node_data.get('h', 0))
+            x         = float(node_data.get('x', 0))
+            y         = float(node_data.get('y', 0))
+            is_start  = bool(node_data.get('start', False))
+            is_goal   = bool(node_data.get('goal', False))
+
+            node = Node(self.node_counter, x, y, heuristic)
+            node.custom_name = label   # always use the label as display name
+
+            if is_start:
+                node.state = 'source'
+                self.source_node = node
+            elif is_goal:
+                node.state = 'goal'
+                self.goal_nodes.append(node)
+            else:
+                node.state = 'empty'
+
+            self.nodes[self.node_counter] = node
+            id_to_node[node_id] = node
+            self.node_counter += 1
+
+        # ── Create edges ──────────────────────────────────────────────────
+        for edge_data in data.get('edges', []):
+            src_id  = str(edge_data.get('source', ''))
+            tgt_id  = str(edge_data.get('target', ''))
+            weight  = float(edge_data.get('weight', 1))
+
+            src_node = id_to_node.get(src_id)
+            tgt_node = id_to_node.get(tgt_id)
+
+            if src_node and tgt_node:
+                src_node.add_neighbor(tgt_node, weight)
+                # For undirected graphs add the reverse edge as well
+                if self.graph_is_undirected:
+                    tgt_node.add_neighbor(src_node, weight)
+
+        print(f'✅ Format B loaded: {len(self.nodes)} nodes, {len(data.get("edges", []))} edges')
+
+    def _load_format_a(self, data):
+        """Load graph from native format (graph.nodes with embedded neighbors)."""
         # Load graph type (directed or undirected)
         self.graph_is_undirected = data.get('metadata', {}).get('is_undirected', False)
         mode_text = "UNDIRECTED" if self.graph_is_undirected else "DIRECTED"
-        print(f'📊 Loaded graph type: {mode_text}')
-        self.update_graph_type_indicator()  # Show the indicator
-        
-        # Create a temporary mapping from name to node for lookups
+        print(f'📊 Loaded graph type (Format A): {mode_text}')
+        self.update_graph_type_indicator()
+
         name_to_node = {}
-        
-        # Load nodes - create them with node_counter as ID
+
+        # ── Create nodes ──────────────────────────────────────────────────
         for node_data in data['graph']['nodes']:
             node_name = node_data['name']
-            
-            # Create node with node_counter as ID
+
             node = Node(self.node_counter, node_data['x'], node_data['y'], node_data['heuristic'])
             node.state = node_data.get('state', 'empty')
-            
+
             # Store custom name if it's not just a number
             if isinstance(node_name, str) and not node_name.isdigit():
                 node.custom_name = node_name
             elif isinstance(node_name, int):
                 node.custom_name = str(node_name)
-            
-            # Store node with node_counter as key
+
             self.nodes[self.node_counter] = node
-            # Keep mapping from original name to node for edge loading
-            # Store both string and int versions for JSON compatibility
             name_to_node[node_name] = node
             if isinstance(node_name, int):
                 name_to_node[str(node_name)] = node
             elif isinstance(node_name, str) and node_name.isdigit():
                 name_to_node[int(node_name)] = node
-            
+
             self.node_counter += 1
-        
-        # Load edges using the name mapping
+
+        # ── Create edges ──────────────────────────────────────────────────
         for node_data in data['graph']['nodes']:
             node = name_to_node[node_data['name']]
             for neighbor_name, weight in node_data.get('neighbors', {}).items():
-                # Try both string and int versions for neighbor lookup
                 neighbor = name_to_node.get(neighbor_name)
                 if not neighbor and isinstance(neighbor_name, str) and neighbor_name.isdigit():
                     neighbor = name_to_node.get(int(neighbor_name))
                 elif not neighbor and isinstance(neighbor_name, int):
                     neighbor = name_to_node.get(str(neighbor_name))
-                
+
                 if neighbor:
                     node.add_neighbor(neighbor, weight)
-        
-        # Set source and goals using name mapping
+
+        # ── Set source & goals ────────────────────────────────────────────
         if data['graph']['source'] is not None:
             source = data['graph']['source']
             self.source_node = name_to_node.get(source)
@@ -2233,19 +2562,16 @@ class GraphVisualizer:
                 self.source_node = name_to_node.get(int(source))
             elif not self.source_node and isinstance(source, int):
                 self.source_node = name_to_node.get(str(source))
-        
+
         for goal_name in data['graph'].get('goals', []):
             goal_node = name_to_node.get(goal_name)
             if not goal_node and isinstance(goal_name, str) and goal_name.isdigit():
                 goal_node = name_to_node.get(int(goal_name))
             elif not goal_node and isinstance(goal_name, int):
                 goal_node = name_to_node.get(str(goal_name))
-            
+
             if goal_node:
                 self.goal_nodes.append(goal_node)
-        
-        self.render()
-        self.update_graph_stats()
     
     def reset_canvas(self, event):
         """Reset canvas to empty"""
