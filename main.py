@@ -1054,6 +1054,7 @@ class GraphVisualizer:
         document['btn-export-gif'].bind('click', self.export_gif)
         document['btn-export-sequence'].bind('click', self.export_sequence)
         document['btn-export-pdf'].bind('click', self.export_pdf)
+        document['btn-export-data-pdf'].bind('click', self.export_data_pdf)
         document['btn-export-svg'].bind('click', self.export_svg)
         document['btn-export-json'].bind('click', self.export_json)
         document['btn-export-csv'].bind('click', self.export_csv)
@@ -1994,12 +1995,14 @@ class GraphVisualizer:
     
     def export_pdf(self, event):
         """Export comprehensive PDF report"""
-        if not window.jsPDF:
+        try:
+            pdf_lib = window.jspdf
+        except AttributeError:
             alert('PDF library not loaded')
             return
         
         # Create PDF document
-        pdf = window.jsPDF.jsPDF()
+        pdf = pdf_lib.jsPDF()
         
         # Add title
         pdf.setFontSize(20)
@@ -2037,13 +2040,241 @@ class GraphVisualizer:
         # Save PDF
         pdf.save('search-report.pdf')
     
+    def _get_display_name(self, node_id):
+        """Return the custom display name for a node id, falling back to the raw id."""
+        if node_id in self.nodes:
+            node = self.nodes[node_id]
+            return node.custom_name if hasattr(node, 'custom_name') and node.custom_name else str(node_id)
+        return str(node_id)
+
+    def _resolve_names(self, id_list):
+        """Convert a list of node ids to display names."""
+        return [self._get_display_name(nid) for nid in id_list]
+
+    def export_data_pdf(self, event):
+        """Export live data pool as a single-page landscape PDF with 4 clearly visible tables."""
+        try:
+            pdf_lib = window.jspdf
+        except AttributeError:
+            alert('PDF library not loaded')
+            return
+
+        try:
+            # ── Gather live data ──────────────────────────────────────
+            fringe = []
+            visited = []
+            traversal = []
+            path = []
+
+            if self.search_agent:
+                if self.animation_states and self.current_state_index >= 0:
+                    state = self.animation_states[self.current_state_index]
+                    fringe    = self._resolve_names(state['fringe'])
+                    visited   = self._resolve_names(state['visited'])
+                    traversal = self._resolve_names(state['traversal'])
+                    path      = self._resolve_names(state['path'])
+                else:
+                    fringe    = self._resolve_names(self.search_agent.fringe_list)
+                    visited   = self._resolve_names(self.search_agent.visited_list)
+                    traversal = self._resolve_names(self.search_agent.traversal_array)
+                    path      = self._resolve_names(self.search_agent.path_found)
+
+            algo_name = document['algorithm-select'].options[
+                document['algorithm-select'].selectedIndex].text
+            date_str = window.Date.new().toLocaleString()
+
+            status_str = 'Not run yet'
+            if self.search_agent:
+                if self.search_agent.success:
+                    status_str = 'Goal Found | Path Cost: ' + str(self.search_agent.path_cost) + ' | Nodes Explored: ' + str(self.search_agent.nodes_explored)
+                else:
+                    reason = self.search_agent.failure_reason if self.search_agent.failure_reason else 'No Path Found'
+                    status_str = str(reason) + ' | Nodes Explored: ' + str(self.search_agent.nodes_explored)
+
+            # ── Create landscape PDF ──────────────────────────────────
+            opts = window.JSON.parse('{"orientation":"landscape","unit":"mm","format":"a4"}')
+            pdf = pdf_lib.jsPDF(opts)
+
+            PW = 297
+            PH = 210
+            M  = 12
+
+            # ── Header stripe ─────────────────────────────────────────
+            pdf.setFillColor(15, 23, 42)
+            pdf.rect(0, 0, PW, 18, 'F')
+            pdf.setFont('helvetica', 'bold')
+            pdf.setFontSize(13)
+            pdf.setTextColor(255, 255, 255)
+            pdf.text('AI Search Algorithm Visualizer - Live Data Report', M, 12)
+            pdf.setFont('helvetica', 'normal')
+            pdf.setFontSize(8)
+            pdf.setTextColor(180, 200, 230)
+            pdf.text(str(algo_name) + '   ' + str(date_str), PW - M - 80, 12)
+
+            # ── Status bar ────────────────────────────────────────────
+            pdf.setFillColor(30, 41, 59)
+            pdf.rect(0, 18, PW, 10, 'F')
+            pdf.setFont('helvetica', 'normal')
+            pdf.setFontSize(9)
+            pdf.setTextColor(148, 200, 255)
+            pdf.text('Status:  ' + str(status_str), M, 25)
+
+            # ── Table layout constants ────────────────────────────────
+            TOP = 32
+            COL_GAP = 6
+            ROW_GAP = 6
+            COL_W = (PW - 2 * M - COL_GAP) / 2
+            TBL_H = (PH - TOP - M - ROW_GAP) / 2
+            ROW_H = 7
+            HDR_H = 8
+            SUB_H = 6
+            PAD = 3
+
+            # Positions for 2x2 grid
+            positions = [
+                (M, TOP),
+                (M + COL_W + COL_GAP, TOP),
+                (M, TOP + TBL_H + ROW_GAP),
+                (M + COL_W + COL_GAP, TOP + TBL_H + ROW_GAP)
+            ]
+            titles = [
+                'OPEN LIST (Frontier)',
+                'CLOSE LIST (Explored)',
+                'TRAVERSAL ORDER',
+                'PATH FOUND'
+            ]
+            colors = [
+                (37, 99, 235),
+                (109, 40, 217),
+                (13, 148, 136),
+                (217, 119, 6)
+            ]
+            data_lists = [fringe, visited, traversal, path]
+
+            # ── Draw each table ───────────────────────────────────────
+            t = 0
+            while t < 4:
+                tx = positions[t][0]
+                ty = positions[t][1]
+                cr = colors[t][0]
+                cg = colors[t][1]
+                cb = colors[t][2]
+                title = titles[t]
+                items = data_lists[t]
+
+                # Outer border
+                pdf.setDrawColor(180, 180, 180)
+                pdf.setLineWidth(0.3)
+                pdf.rect(tx, ty, COL_W, TBL_H)
+
+                # Title bar
+                pdf.setFillColor(cr, cg, cb)
+                pdf.rect(tx, ty, COL_W, HDR_H, 'F')
+                pdf.setFont('helvetica', 'bold')
+                pdf.setFontSize(10)
+                pdf.setTextColor(255, 255, 255)
+                pdf.text(title, tx + PAD, ty + HDR_H - 2.5)
+
+                # Item count
+                count_str = '(' + str(len(items)) + ' items)'
+                pdf.setFontSize(8)
+                pdf.text(count_str, tx + COL_W - PAD - 25, ty + HDR_H - 2.5)
+
+                # Column header row
+                pdf.setFillColor(240, 242, 245)
+                pdf.rect(tx, ty + HDR_H, COL_W, SUB_H, 'F')
+                pdf.setFont('helvetica', 'bold')
+                pdf.setFontSize(8)
+                pdf.setTextColor(80, 80, 90)
+                pdf.text('#', tx + PAD, ty + HDR_H + SUB_H - 1.8)
+                pdf.text('Node', tx + PAD + 10, ty + HDR_H + SUB_H - 1.8)
+
+                # Separator below column headers
+                pdf.setDrawColor(200, 200, 210)
+                pdf.setLineWidth(0.2)
+                pdf.line(tx, ty + HDR_H + SUB_H, tx + COL_W, ty + HDR_H + SUB_H)
+
+                # Data rows
+                content_top = ty + HDR_H + SUB_H
+                avail_h = TBL_H - HDR_H - SUB_H
+                max_rows = int(avail_h / ROW_H)
+
+                pdf.setFont('helvetica', 'normal')
+                pdf.setFontSize(8)
+
+                if len(items) == 0:
+                    pdf.setTextColor(160, 160, 170)
+                    pdf.text('-- empty --', tx + PAD + 10, content_top + ROW_H - 2)
+                else:
+                    show_count = len(items)
+                    if show_count > max_rows:
+                        show_count = max_rows
+                    has_overflow = len(items) > max_rows
+                    if has_overflow:
+                        show_count = max_rows - 1
+
+                    idx = 0
+                    while idx < show_count:
+                        ry = content_top + idx * ROW_H
+                        # Alternating row bg
+                        if idx % 2 == 1:
+                            pdf.setFillColor(248, 249, 252)
+                            pdf.rect(tx, ry, COL_W, ROW_H, 'F')
+                        # Row separator
+                        pdf.setDrawColor(220, 222, 228)
+                        pdf.setLineWidth(0.15)
+                        pdf.line(tx, ry + ROW_H, tx + COL_W, ry + ROW_H)
+                        # Index number
+                        pdf.setTextColor(100, 100, 110)
+                        pdf.setFont('helvetica', 'normal')
+                        pdf.setFontSize(8)
+                        pdf.text(str(idx + 1), tx + PAD, ry + ROW_H - 2)
+                        # Node name
+                        pdf.setTextColor(30, 30, 40)
+                        name_s = str(items[idx])
+                        if len(name_s) > 22:
+                            name_s = name_s[:20] + '..'
+                        pdf.text(name_s, tx + PAD + 10, ry + ROW_H - 2)
+                        idx = idx + 1
+
+                    # Overflow row
+                    if has_overflow:
+                        oy = content_top + show_count * ROW_H
+                        pdf.setFillColor(255, 250, 230)
+                        pdf.rect(tx, oy, COL_W, ROW_H, 'F')
+                        pdf.setFont('helvetica', 'italic')
+                        pdf.setFontSize(7)
+                        pdf.setTextColor(160, 120, 30)
+                        remaining = len(items) - show_count
+                        pdf.text('  ... and ' + str(remaining) + ' more', tx + PAD, oy + ROW_H - 2)
+
+                t = t + 1
+
+            # ── Footer ────────────────────────────────────────────────
+            pdf.setDrawColor(100, 120, 150)
+            pdf.setLineWidth(0.3)
+            pdf.line(M, PH - 5, PW - M, PH - 5)
+            pdf.setFont('helvetica', 'italic')
+            pdf.setFontSize(7)
+            pdf.setTextColor(130, 140, 160)
+            pdf.text('Generated by AI Search Algorithm Visualizer v2.0', M, PH - 2)
+            pdf.text('Page 1 / 1', PW - M - 20, PH - 2)
+
+            # ── Save / auto-download ──────────────────────────────────
+            pdf.save('search-live-data.pdf')
+
+        except Exception as ex:
+            print('PDF export error: ' + str(ex))
+            alert('Error exporting PDF: ' + str(ex))
+
+
     def export_svg(self, event):
         """Export graph as SVG"""
         svg_content = self.generate_svg()
         blob = window.Blob.new([svg_content], {'type': 'image/svg+xml'})
         url = window.URL.createObjectURL(blob)
         self.download_file(url, 'graph.svg')
-    
+
     def generate_svg(self):
         """Generate SVG representation of graph"""
         svg = f'<svg width="{self.canvas.width}" height="{self.canvas.height}" xmlns="http://www.w3.org/2000/svg">\n'
